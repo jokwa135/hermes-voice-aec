@@ -184,3 +184,129 @@ test("worklet runs compact RNNoise v0.1 standalone fallback asynchronously", asy
 
   proc.port.onmessage({ data: { type: "dispose" } });
 });
+
+test("worklet Reference PBFDAF AEC crushes delayed reverberant speaker echo while preserving double-talk barge-in", () => {
+  const v02Wasm = new Uint8Array(fs.readFileSync(v02WasmPath));
+  const rate = 48000;
+  const refRate = 16000;
+  const { ProcessorCtor, messages } = instantiateWorkletFromBuiltPlugin(rate);
+  const proc = new ProcessorCtor({
+    processorOptions: {
+      wasmBinary: v02Wasm,
+      modelVersion: "0.2",
+      enabled: true,
+      preset: "balanced",
+      playing: true
+    }
+  });
+
+  // 5 seconds at 16 kHz far-end TTS signal (modulated multi-formant voice)
+  const totalSec = 5;
+  const refLen = refRate * totalSec;
+  const far16k = new Float32Array(refLen);
+  let seed = 1337;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+  for (let i = 0; i < refLen; i++) {
+    const t = i / refRate;
+    const syll = 0.55 + 0.45 * Math.sin(2 * Math.PI * 3.6 * t);
+    const f0 = 190 + 30 * Math.sin(2 * Math.PI * 1.4 * t);
+    far16k[i] =
+      0.42 *
+      syll *
+      (0.45 * Math.sin(2 * Math.PI * f0 * t) +
+        0.3 * Math.sin(2 * Math.PI * (f0 * 2.7) * t) +
+        0.18 * Math.sin(2 * Math.PI * (f0 * 5.1) * t) +
+        0.1 * rand());
+  }
+
+  // Realistic room impulse response at 48 kHz: 75 ms delay (3600 samples) + reflections + speaker nonlinearity
+  const micLen = rate * totalSec;
+  const mic = new Float32Array(micLen);
+  const nearEnd = new Float32Array(micLen);
+  const taps = [
+    [3600, 0.55],
+    [3690, -0.28],
+    [3920, 0.22],
+    [4300, -0.16],
+    [4950, 0.11],
+    [5800, -0.07]
+  ];
+
+  // User interrupts during seconds 3.2..4.6 (double-talk!)
+  for (let i = Math.floor(3.2 * rate); i < Math.floor(4.6 * rate); i++) {
+    const t = i / rate;
+    const syll = 0.65 + 0.35 * Math.sin(2 * Math.PI * 4.4 * t);
+    const f0 = 126 + 18 * Math.cos(2 * Math.PI * 1.8 * t);
+    nearEnd[i] =
+      0.34 *
+      syll *
+      (0.5 * Math.sin(2 * Math.PI * f0 * t) +
+        0.35 * Math.sin(2 * Math.PI * (f0 * 3.1) * t) +
+        0.2 * Math.sin(2 * Math.PI * (f0 * 6.2) * t));
+  }
+
+  for (let i = 0; i < micLen; i++) {
+    let echo = 0;
+    for (const [d, g] of taps) {
+      const srcIdx = i - d;
+      if (srcIdx >= 0) {
+        const refIdx = Math.min(refLen - 1, Math.floor(srcIdx / 3));
+        echo += g * far16k[refIdx];
+      }
+    }
+    echo = Math.tanh(echo * 1.35) / 1.35;
+    mic[i] = echo + nearEnd[i] + 0.002 * rand();
+  }
+
+  // Feed far-end reference in 0.5 s chunks ahead of playback, matching plugin-main.js
+  const out = new Float32Array(micLen);
+  const chunkRef = refRate / 2;
+  let nextRefFeedSample = 0;
+  for (let pos = 0; pos + 128 <= micLen; pos += 128) {
+    const curRefSample = Math.floor(pos / 3);
+    if (curRefSample >= nextRefFeedSample && nextRefFeedSample < refLen) {
+      const slice = far16k.subarray(nextRefFeedSample, Math.min(refLen, nextRefFeedSample + chunkRef));
+      proc.port.onmessage({
+        data: { type: "refChunk", samples: slice, delaySamples: Math.max(0, nextRefFeedSample - curRefSample) }
+      });
+      nextRefFeedSample += chunkRef;
+    }
+    const inBlock = mic.subarray(pos, pos + 128);
+    const outBlock = new Float32Array(128);
+    proc.process([[inBlock]], [[outBlock]]);
+    out.set(outBlock, pos);
+  }
+
+  const rmsWindow = (buf, s0, s1) => {
+    const a = Math.floor(s0 * rate);
+    const b = Math.floor(s1 * rate);
+    let sum = 0;
+    for (let i = a; i < b; i++) sum += buf[i] * buf[i];
+    return Math.sqrt(sum / (b - a));
+  };
+
+  const echoIn = rmsWindow(mic, 1.0, 3.0);
+  const echoOut = rmsWindow(out, 1.0, 3.0);
+  const echoReductionDb = 20 * Math.log10((echoIn + 1e-9) / (echoOut + 1e-9));
+
+  const dtOut = rmsWindow(out, 3.5, 4.5);
+  const dtOverEchoDb = 20 * Math.log10((dtOut + 1e-9) / (echoOut + 1e-9));
+
+  assert.ok(
+    echoReductionDb >= 25,
+    `Expected >=25 dB speaker echo suppression, got ${echoReductionDb.toFixed(1)} dB (in=${echoIn.toFixed(4)}, out=${echoOut.toFixed(4)})`
+  );
+  assert.ok(
+    dtOverEchoDb >= 15,
+    `Expected double-talk voice >=15 dB above echo floor, got ${dtOverEchoDb.toFixed(1)} dB (dtOut=${dtOut.toFixed(4)}, echoOut=${echoOut.toFixed(4)})`
+  );
+  assert.ok(
+    messages.some((m) => m.type === "telemetry" && m.refActive === true),
+    "Expected live refActive telemetry from worklet"
+  );
+
+  proc.port.onmessage({ data: { type: "dispose" } });
+});

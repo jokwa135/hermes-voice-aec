@@ -1,6 +1,5 @@
 import {
   atom,
-  Badge,
   Button,
   host,
   PALETTE_AREA,
@@ -37,9 +36,52 @@ const $aecMode = atom("idle"); // 'idle' | 'loopback' | 'standard' | 'off'
 const $modelVersion = atom("0.1"); // '0.2' | '0.1'
 const $vad = atom(0);
 const $gate = atom(1);
+const $erleDb = atom(0);
+const $refActive = atom(false);
+const $doubleTalk = atom(false);
 const $playing = atom(false);
 const $backendStatus = atom(null); // { platform, loopback_flag_configured, rnnoise_v02_available }
 const $flagBusy = atom(false);
+
+const AEC_REF_RATE = 16000;
+
+function downmixAndResampleTo16k(audioBuffer, offsetSec = 0, durationSec = undefined) {
+  if (!audioBuffer || !audioBuffer.numberOfChannels || !audioBuffer.length) return null;
+  const srcRate = audioBuffer.sampleRate || 48000;
+  const startSample = Math.max(0, Math.min(audioBuffer.length, Math.floor((offsetSec || 0) * srcRate)));
+  const maxSamples = audioBuffer.length - startSample;
+  const srcLen =
+    typeof durationSec === "number" && Number.isFinite(durationSec) && durationSec > 0
+      ? Math.min(maxSamples, Math.ceil(durationSec * srcRate))
+      : maxSamples;
+  if (srcLen <= 0) return null;
+
+  const chCount = audioBuffer.numberOfChannels;
+  const channels = [];
+  for (let c = 0; c < chCount; c++) {
+    channels.push(audioBuffer.getChannelData(c));
+  }
+
+  const outLen = Math.max(1, Math.round((srcLen * AEC_REF_RATE) / srcRate));
+  const out = new Float32Array(outLen);
+  const ratio = srcLen / outLen;
+  const invCh = 1 / chCount;
+
+  for (let i = 0; i < outLen; i++) {
+    const pos = startSample + i * ratio;
+    const idx = Math.min(audioBuffer.length - 1, Math.floor(pos));
+    const next = Math.min(audioBuffer.length - 1, idx + 1);
+    const frac = pos - Math.floor(pos);
+    let sum = 0;
+    for (let c = 0; c < chCount; c++) {
+      const a = channels[c][idx];
+      const b = channels[c][next];
+      sum += a + (b - a) * frac;
+    }
+    out[i] = sum * invCh;
+  }
+  return out;
+}
 
 function decodeBase64ToBytes(b64) {
   const raw = atob(b64);
@@ -121,10 +163,56 @@ function createAudioInterceptor(ctx) {
   let workletBlobUrl = null;
   let activeLoopbackStreams = 0;
 
-  // Lightweight playback activity observer so the AudioWorklet tightens its
-  // neural VAD threshold while Hermes TTS is actively speaking out loud.
+  // Far-end TTS playback reference observer + digital PCM tap.
+  // Feeds the exact 16 kHz speaker waveform into the AudioWorklet's Two-Path
+  // PBFDAF acoustic echo canceller for both WebAudio and HTMLAudioElement TTS.
   const activeAudioElements = new Set();
   const activeBufferSources = new Set();
+  const htmlElementTimers = new Map();
+  const decodedAudioCache = new Map(); // src -> Promise<Float32Array | null>
+  let decodeCtx = null;
+
+  const getDecodeContext = () => {
+    if (!decodeCtx && typeof window !== "undefined") {
+      const Ctor = window.AudioContext || window.webkitAudioContext;
+      if (Ctor) {
+        try {
+          decodeCtx = new Ctor();
+        } catch {
+          decodeCtx = null;
+        }
+      }
+    }
+    return decodeCtx;
+  };
+
+  const postRefChunk = (samples, delaySamples = 0) => {
+    if (!samples || !samples.length || activeNodes.size === 0) return;
+    // Slice large clips into 0.5 s chunks so postMessage stays tiny & responsive.
+    const chunkMax = AEC_REF_RATE >> 1;
+    for (let off = 0; off < samples.length; off += chunkMax) {
+      const slice = samples.subarray(off, Math.min(samples.length, off + chunkMax));
+      const d = Math.max(0, Math.round(delaySamples + off));
+      const append = off > 0;
+      for (const node of activeNodes) {
+        try {
+          node.port.postMessage({ type: "refChunk", samples: slice, delaySamples: d, append });
+        } catch {
+          // port closed
+        }
+      }
+    }
+  };
+
+  const postClearRef = () => {
+    for (const node of activeNodes) {
+      try {
+        node.port.postMessage({ type: "clearRef" });
+      } catch {
+        // port closed
+      }
+    }
+  };
 
   const updatePlayingState = () => {
     const isPlaying = activeAudioElements.size > 0 || activeBufferSources.size > 0;
@@ -137,7 +225,33 @@ function createAudioInterceptor(ctx) {
           // port closed
         }
       }
+      if (!isPlaying) {
+        postClearRef();
+      }
     }
+  };
+
+  const decodeElementUrlTo16k = (src) => {
+    if (!src || typeof src !== "string") return Promise.resolve(null);
+    if (!src.startsWith("data:") && !src.startsWith("blob:")) return Promise.resolve(null);
+    if (decodedAudioCache.has(src)) return decodedAudioCache.get(src);
+
+    const p = fetch(src)
+      .then((res) => res.arrayBuffer())
+      .then((buf) => {
+        const dc = getDecodeContext();
+        if (!dc) return null;
+        return dc.decodeAudioData(buf.slice(0));
+      })
+      .then((audioBuf) => downmixAndResampleTo16k(audioBuf))
+      .catch(() => null);
+
+    if (decodedAudioCache.size > 16) {
+      const oldest = decodedAudioCache.keys().next().value;
+      if (oldest) decodedAudioCache.delete(oldest);
+    }
+    decodedAudioCache.set(src, p);
+    return p;
   };
 
   const broadcastConfig = () => {
@@ -156,13 +270,21 @@ function createAudioInterceptor(ctx) {
     }
   };
 
-  // Patch HTMLAudioElement.prototype.play passively (no behavior change).
+  // Patch HTMLAudioElement.prototype.play passively (tracks state + decodes far-end reference).
   const origAudioPlay =
     typeof HTMLAudioElement !== "undefined" ? HTMLAudioElement.prototype.play : null;
   if (origAudioPlay) {
     HTMLAudioElement.prototype.play = function patchedHermesAecPlay(...args) {
       const el = this;
+      const stopPump = () => {
+        const timer = htmlElementTimers.get(el);
+        if (timer) {
+          clearInterval(timer);
+          htmlElementTimers.delete(el);
+        }
+      };
       const done = () => {
+        stopPump();
         if (activeAudioElements.delete(el)) updatePlayingState();
       };
       if (!activeAudioElements.has(el)) {
@@ -171,6 +293,35 @@ function createAudioInterceptor(ctx) {
         el.addEventListener("pause", done, { once: true });
         el.addEventListener("error", done, { once: true });
         updatePlayingState();
+
+        // Decode data:/blob: TTS clips into 16 kHz far-end reference PCM and pump live slices.
+        if (el.src && activeNodes.size > 0) {
+          let lastSampleSent = Math.floor((el.currentTime || 0) * AEC_REF_RATE);
+          void decodeElementUrlTo16k(el.src).then((pcm16k) => {
+            if (!pcm16k || !activeAudioElements.has(el) || el.paused || el.ended) return;
+            const pump = () => {
+              if (!activeAudioElements.has(el) || el.paused || el.ended) {
+                stopPump();
+                return;
+              }
+              const nowPos = Math.floor((el.currentTime || 0) * AEC_REF_RATE);
+              const horizon = Math.min(pcm16k.length, nowPos + Math.round(AEC_REF_RATE * 0.12));
+              if (nowPos < lastSampleSent - AEC_REF_RATE * 0.25) {
+                lastSampleSent = nowPos;
+              }
+              const startPos = Math.max(nowPos, lastSampleSent);
+              if (horizon > startPos) {
+                const slice = pcm16k.subarray(startPos, horizon);
+                const delaySamples = Math.max(0, startPos - nowPos);
+                postRefChunk(slice, delaySamples);
+                lastSampleSent = horizon;
+              }
+            };
+            pump();
+            const timer = setInterval(pump, 40);
+            htmlElementTimers.set(el, timer);
+          });
+        }
       }
       const result = origAudioPlay.apply(this, args);
       if (result && typeof result.catch === "function") {
@@ -180,11 +331,14 @@ function createAudioInterceptor(ctx) {
     };
   }
 
-  // Patch AudioBufferSourceNode.prototype.start passively (tracks WebAudio TTS streams).
+  // Patch AudioBufferSourceNode.prototype.start & .stop passively (tracks WebAudio TTS streams
+  // and feeds exact scheduled far-end PCM into our PBFDAF acoustic echo canceller).
   const origSourceStart =
     typeof AudioBufferSourceNode !== "undefined" ? AudioBufferSourceNode.prototype.start : null;
+  const origSourceStop =
+    typeof AudioBufferSourceNode !== "undefined" ? AudioBufferSourceNode.prototype.stop : null;
   if (origSourceStart) {
-    AudioBufferSourceNode.prototype.start = function patchedHermesAecStart(...args) {
+    AudioBufferSourceNode.prototype.start = function patchedHermesAecStart(when, offset, duration) {
       const src = this;
       const done = () => {
         if (activeBufferSources.delete(src)) updatePlayingState();
@@ -195,11 +349,30 @@ function createAudioInterceptor(ctx) {
         updatePlayingState();
       }
       try {
-        return origSourceStart.apply(this, args);
+        const res = origSourceStart.apply(this, arguments);
+        if (src.buffer && activeNodes.size > 0) {
+          const ctxTime = src.context ? src.context.currentTime : 0;
+          const startAt = typeof when === "number" && Number.isFinite(when) ? when : ctxTime;
+          const delaySec = Math.max(0, startAt - ctxTime);
+          const pcm16k = downmixAndResampleTo16k(src.buffer, offset || 0, duration);
+          if (pcm16k && pcm16k.length > 0) {
+            postRefChunk(pcm16k, Math.round(delaySec * AEC_REF_RATE));
+          }
+        }
+        return res;
       } catch (err) {
         done();
         throw err;
       }
+    };
+  }
+  if (origSourceStop) {
+    AudioBufferSourceNode.prototype.stop = function patchedHermesAecStop(...args) {
+      const src = this;
+      if (activeBufferSources.delete(src)) {
+        updatePlayingState();
+      }
+      return origSourceStop.apply(this, args);
     };
   }
 
@@ -291,6 +464,9 @@ function createAudioInterceptor(ctx) {
         $aecMode.set("idle");
         $vad.set(0);
         $gate.set(1);
+        $erleDb.set(0);
+        $refActive.set(false);
+        $doubleTalk.set(false);
       }
     };
 
@@ -335,6 +511,9 @@ function createAudioInterceptor(ctx) {
         if (d && d.type === "telemetry") {
           $vad.set(d.vad);
           $gate.set(d.gate);
+          if (typeof d.erleDb === "number") $erleDb.set(d.erleDb);
+          if (typeof d.refActive === "boolean") $refActive.set(d.refActive);
+          if (typeof d.doubleTalk === "boolean") $doubleTalk.set(d.doubleTalk);
         }
       };
 
@@ -396,11 +575,12 @@ function createAudioInterceptor(ctx) {
       const audio = constraints.audio;
       const isUncancelledTwin = typeof audio === "object" && audio.echoCancellation === false;
 
-      // Block Hermes Desktop's competing uncancelled twin capture when Windows
-      // WASAPI system-loopback AEC ('all') is already active on this device.
-      if (isUncancelledTwin && activeLoopbackStreams > 0) {
+      // Block Hermes Desktop's competing uncancelled twin capture whenever our
+      // Reference AEC + RNNoise pipeline is active on this device so open-speaker
+      // barge-in never bypasses echo cancellation.
+      if (isUncancelledTwin && (activeLoopbackStreams > 0 || activePipelines.size > 0)) {
         throw new DOMException(
-          "Uncancelled twin skipped while system-loopback AEC is active",
+          "Uncancelled twin skipped while Voice AEC pipeline is active",
           "OverconstrainedError"
         );
       }
@@ -452,6 +632,18 @@ function createAudioInterceptor(ctx) {
       if (origSourceStart) {
         AudioBufferSourceNode.prototype.start = origSourceStart;
       }
+      if (origSourceStop) {
+        AudioBufferSourceNode.prototype.stop = origSourceStop;
+      }
+      for (const timer of htmlElementTimers.values()) {
+        clearInterval(timer);
+      }
+      htmlElementTimers.clear();
+      decodedAudioCache.clear();
+      if (decodeCtx && decodeCtx.state !== "closed") {
+        void decodeCtx.close().catch(() => {});
+        decodeCtx = null;
+      }
       for (const cleanup of [...activePipelines]) {
         cleanup();
       }
@@ -470,7 +662,19 @@ function VadMeterBar() {
   const vad = useValue($vad);
   const active = useValue($activePipelines) > 0;
   const playing = useValue($playing);
+  const refActive = useValue($refActive);
+  const erleDb = useValue($erleDb);
+  const doubleTalk = useValue($doubleTalk);
   const pct = Math.round(Math.max(0, Math.min(1, vad)) * 100);
+  const erleRounded = Math.round(erleDb);
+
+  const label = refActive || playing
+    ? doubleTalk
+      ? "VAD · User Barge-In"
+      : erleRounded >= 3
+        ? `Ref AEC · -${erleRounded} dB`
+        : "Ref AEC Active"
+    : "Neural Speech VAD";
 
   return jsxs("div", {
     style: { display: "flex", flexDirection: "column", gap: "4px" },
@@ -483,7 +687,7 @@ function VadMeterBar() {
           color: "var(--ui-text-secondary)"
         },
         children: [
-          jsx("span", { children: playing ? "Neural VAD (Speaker Active)" : "Neural Speech VAD" }),
+          jsx("span", { children: label }),
           jsx("span", { style: { fontVariantNumeric: "tabular-nums" }, children: active ? `${pct}%` : "Idle" })
         ]
       }),
@@ -552,13 +756,11 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
 
   const tone = !enabled ? "muted" : activeCount > 0 ? "good" : "warn";
   const aecBadge =
-    aecMode === "loopback"
-      ? "Loopback AEC"
-      : aecMode === "standard"
-        ? "Standard AEC"
-        : activeCount > 0
-          ? "No AEC"
-          : "Standby";
+    activeCount > 0
+      ? aecMode === "loopback"
+        ? "Loopback + Ref AEC"
+        : "Ref AEC Active"
+      : "Standby";
 
   const showWinFlagAction =
     backendStatus && backendStatus.platform === "win32";
@@ -639,18 +841,30 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
             jsx(VadMeterBar, {}),
             showWinFlagAction
               ? jsxs("div", {
-                  style: { display: "flex", flexDirection: "column", gap: "6px" },
+                  style: { display: "flex", flexDirection: "column", gap: "8px" },
                   children: [
                     jsx(Separator, {}),
                     jsxs("div", {
-                      style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px" },
+                      style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" },
                       children: [
                         jsx("span", {
                           style: { fontSize: "11px", color: "var(--ui-text-secondary)" },
                           children: "Windows Loopback AEC"
                         }),
-                        jsx(Badge, {
-                          variant: backendStatus.loopback_flag_configured ? "default" : "secondary",
+                        jsx("span", {
+                          style: {
+                            fontSize: "10.5px",
+                            fontWeight: 500,
+                            lineHeight: "16px",
+                            padding: "1px 7px",
+                            borderRadius: "9999px",
+                            background: backendStatus.loopback_flag_configured
+                              ? "rgba(34, 197, 94, 0.16)"
+                              : "var(--ui-surface-secondary)",
+                            color: backendStatus.loopback_flag_configured
+                              ? "rgb(74, 222, 128)"
+                              : "var(--ui-text-secondary)"
+                          },
                           children: backendStatus.loopback_flag_configured ? "Configured" : "Not Set"
                         })
                       ]
@@ -660,6 +874,7 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
                       variant: backendStatus.loopback_flag_configured ? "outline" : "default",
                       disabled: flagBusy,
                       onClick: handleToggleLoopbackFlag,
+                      style: { width: "100%", height: "28px" },
                       children: backendStatus.loopback_flag_configured
                         ? "Remove Loopback Flag"
                         : "Enable Windows Loopback Flag"

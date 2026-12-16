@@ -25,9 +25,12 @@ function stripExportDefault(code, exportName) {
 }
 
 function buildWorkletBundle() {
+  const aecCoreRaw = fs.readFileSync(path.join(srcDir, "aec-core.js"), "utf8");
   const v02GlueRaw = fs.readFileSync(path.join(assetsDir, "rnnoise-v02-glue.js"), "utf8");
   const v01GlueRaw = fs.readFileSync(path.join(assetsDir, "rnnoise-v01-glue.js"), "utf8");
   const workletBody = fs.readFileSync(path.join(srcDir, "worklet-body.js"), "utf8");
+
+  const aecCoreInlined = aecCoreRaw.replace(/^\s*export\s+\{[\s\S]*?\};?\s*$/m, "");
 
   // Wrap each Emscripten glue in its own IIFE so internal globals never collide,
   // and replace `import.meta.url` (unused when wasmBinary is supplied) for Blob AudioWorklet safety.
@@ -41,7 +44,8 @@ function buildWorkletBundle() {
   const v01Wrapped = `const createRnnoiseV01Async = (() => {\n${cleanGlue(v01GlueRaw, "createRNNWasmModule")}\n})();`;
 
   return [
-    "// Hermes Voice AEC & Denoise AudioWorklet bundle (RNNoise v0.2 + v0.1)",
+    "// Hermes Voice AEC & Denoise AudioWorklet bundle (PBFDAF Reference AEC + RNNoise v0.2/v0.1)",
+    aecCoreInlined,
     v02Wrapped,
     v01Wrapped,
     workletBody
