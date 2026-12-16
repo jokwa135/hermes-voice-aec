@@ -182,6 +182,7 @@ function createPartitionedAec(options = {}) {
   let preset = options.preset || "balanced";
   let frameCounter = 0;
   let refTailFrames = 0;
+  let refRunFrames = 0;
   let refPowerBroad = 0;
   let micPowerBroad = 0;
   let errMainPowerBroad = 0;
@@ -224,6 +225,7 @@ function createPartitionedAec(options = {}) {
       wShadIm[p].fill(0);
     }
     refTailFrames = 0;
+    refRunFrames = 0;
     refPowerBroad = 0;
     micPowerBroad = 0;
     errMainPowerBroad = 0;
@@ -253,8 +255,11 @@ function createPartitionedAec(options = {}) {
     if (refRms > 0.0008) {
       // Keep AEC tail active for ~360 ms after far-end drops to silence
       refTailFrames = P + 6;
+      refRunFrames = Math.min(P, refRunFrames + 1);
     } else if (refTailFrames > 0) {
       refTailFrames--;
+    } else {
+      refRunFrames = 0;
     }
     // Drive refActive strictly from actual far-end reference audio so a missed
     // playback-end event can NEVER leave the mic gated after barge-in.
@@ -475,6 +480,7 @@ function createPartitionedAec(options = {}) {
 
     const coldWarmup = !echoConverged && !doubleTalk;
     const leakCoeff = coldWarmup ? Math.max(tuning.leakBeta, 2.5) : tuning.leakBeta;
+    const activePartitions = coldWarmup ? Math.max(1, refRunFrames) : P;
 
     for (let k = 0; k < AEC_BINS; k++) {
       const ePow = resRe[k] * resRe[k] + resIm[k] * resIm[k];
@@ -485,11 +491,11 @@ function createPartitionedAec(options = {}) {
 
       // Estimated nonlinear + unmodeled residual echo power in bin k.
       // Before the adaptive filter converges on a cold session (yPowerSmooth ~ 0),
-      // use a conservative far-end spectral bound so the first 500 ms of speaker
-      // playback cannot leak through and trigger false barge-in while weights warm up.
+      // normalize over activePartitions rather than full P so the first 320 ms of
+      // speaker playback cannot leak through and trigger false barge-in.
       const resEchoPow =
         tuning.resAlpha * yPowerSmooth[k] +
-        (leakCoeff * xPowerSmooth[k]) / P;
+        (leakCoeff * xPowerSmooth[k]) / activePartitions;
 
       let targetGain = 1.0 - resEchoPow / (ePowerSmooth[k] + 1e-7);
       const floor = doubleTalk ? tuning.minGain * 2.5 : tuning.echoOnlyFloor;
