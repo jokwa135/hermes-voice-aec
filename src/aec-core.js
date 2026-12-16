@@ -473,6 +473,9 @@ function createPartitionedAec(options = {}) {
     const activeYRe = useShadowErr ? yShadRe : yMainRe;
     const activeYIm = useShadowErr ? yShadIm : yMainIm;
 
+    const coldWarmup = !echoConverged && !doubleTalk;
+    const leakCoeff = coldWarmup ? Math.max(tuning.leakBeta, 2.5) : tuning.leakBeta;
+
     for (let k = 0; k < AEC_BINS; k++) {
       const ePow = resRe[k] * resRe[k] + resIm[k] * resIm[k];
       const yPow = activeYRe[k] * activeYRe[k] + activeYIm[k] * activeYIm[k];
@@ -480,18 +483,21 @@ function createPartitionedAec(options = {}) {
       ePowerSmooth[k] = 0.55 * ePowerSmooth[k] + 0.45 * ePow;
       yPowerSmooth[k] = 0.65 * yPowerSmooth[k] + 0.35 * yPow;
 
-      // Estimated nonlinear + unmodeled residual echo power in bin k
+      // Estimated nonlinear + unmodeled residual echo power in bin k.
+      // Before the adaptive filter converges on a cold session (yPowerSmooth ~ 0),
+      // use a conservative far-end spectral bound so the first 500 ms of speaker
+      // playback cannot leak through and trigger false barge-in while weights warm up.
       const resEchoPow =
         tuning.resAlpha * yPowerSmooth[k] +
-        (tuning.leakBeta * xPowerSmooth[k]) / P;
+        (leakCoeff * xPowerSmooth[k]) / P;
 
       let targetGain = 1.0 - resEchoPow / (ePowerSmooth[k] + 1e-7);
       const floor = doubleTalk ? tuning.minGain * 2.5 : tuning.echoOnlyFloor;
       if (targetGain < floor) targetGain = floor;
       if (targetGain > 1.0) targetGain = 1.0;
 
-      // Fast attack when speech breaks through, smooth decay to avoid musical noise
-      const alpha = targetGain > gainSmooth[k] ? 0.55 : 0.25;
+      // Fast attack when speech breaks through; fast clamp during cold-start warmup.
+      const alpha = targetGain > gainSmooth[k] ? 0.55 : coldWarmup ? 0.65 : 0.25;
       gainSmooth[k] = gainSmooth[k] + alpha * (targetGain - gainSmooth[k]);
 
       resRe[k] *= gainSmooth[k];

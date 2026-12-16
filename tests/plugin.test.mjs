@@ -288,6 +288,17 @@ test("worklet Reference PBFDAF AEC crushes delayed reverberant speaker echo whil
     return Math.sqrt(sum / (b - a));
   };
 
+  // 0. Cold-start window (first 500 ms before adaptive filter weights warm up)
+  // must already clamp speaker echo by >= 18 dB so a brand-new voice session
+  // never self-interrupts on its very first sentence.
+  const coldIn = rmsWindow(mic, 0.1, 0.5);
+  const coldOut = rmsWindow(out, 0.1, 0.5);
+  const coldReductionDb = 20 * Math.log10((coldIn + 1e-9) / (coldOut + 1e-9));
+  assert.ok(
+    coldReductionDb >= 18,
+    `Expected >=18 dB cold-start (0.1..0.5s) echo suppression, got ${coldReductionDb.toFixed(1)} dB`
+  );
+
   const echoIn = rmsWindow(mic, 1.0, 3.0);
   const echoOut = rmsWindow(out, 1.0, 3.0);
   const echoReductionDb = 20 * Math.log10((echoIn + 1e-9) / (echoOut + 1e-9));
@@ -319,4 +330,245 @@ test("worklet Reference PBFDAF AEC crushes delayed reverberant speaker echo whil
   );
 
   proc.port.onmessage({ data: { type: "dispose" } });
+});
+
+test("late worklet attach replays unread far-end AudioBufferSourceNode and local HTMLAudioElement references", async () => {
+  const built = fs.readFileSync(builtPluginPath, "utf8");
+  // Strip ESM imports/export default so we can instantiate plugin.register() in an isolated VM.
+  const runnable = built
+    .replace(/^\s*import\s+[\s\S]*?;\s*$/gm, "")
+    .replace(/\bexport\s+default\s+\{/, "globalThis.__plugin = {");
+
+  const postedMessages = [];
+  const createEventTarget = () => {
+    const map = new Map();
+    return {
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      dispatch(type) {
+        for (const fn of map.get(type) || []) fn();
+      }
+    };
+  };
+
+  class FakeAudioBufferSourceNode {
+    constructor(ctx, buffer) {
+      Object.assign(this, createEventTarget());
+      this.context = ctx;
+      this.buffer = buffer;
+    }
+    start() {}
+    stop() {}
+  }
+
+  class FakeHTMLAudioElement {
+    constructor(src) {
+      Object.assign(this, createEventTarget());
+      this.src = src;
+      this.currentSrc = src;
+      this.currentTime = 0;
+      this.paused = false;
+      this.ended = false;
+    }
+    play() {
+      return Promise.resolve();
+    }
+  }
+
+  const fakeDecodedSamples = new Float32Array(48000);
+  for (let i = 0; i < fakeDecodedSamples.length; i++) fakeDecodedSamples[i] = 0.25;
+  const fakeDecodedBuffer = {
+    numberOfChannels: 1,
+    sampleRate: 48000,
+    length: 48000,
+    duration: 1.0,
+    getChannelData: () => fakeDecodedSamples
+  };
+
+  let addModuleRelease = null;
+  class FakeAudioContext {
+    constructor() {
+      this.sampleRate = 48000;
+      this.state = "running";
+      this.currentTime = 0;
+      this.destination = {};
+      this.audioWorklet = {
+        addModule: () =>
+          new Promise((resolve) => {
+            addModuleRelease = resolve;
+          })
+      };
+    }
+    resume() {
+      return Promise.resolve();
+    }
+    close() {
+      this.state = "closed";
+      return Promise.resolve();
+    }
+    decodeAudioData() {
+      return Promise.resolve(fakeDecodedBuffer);
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} };
+    }
+    createMediaStreamDestination() {
+      const outTrack = {
+        getSettings: () => ({ echoCancellation: true }),
+        stop() {}
+      };
+      return {
+        stream: { getAudioTracks: () => [outTrack], getTracks: () => [outTrack] },
+        disconnect() {}
+      };
+    }
+    createGain() {
+      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+    }
+  }
+
+  class FakeAudioWorkletNode {
+    constructor() {
+      this.port = {
+        onmessage: null,
+        postMessage: (msg) => postedMessages.push(msg)
+      };
+    }
+    connect() {}
+    disconnect() {}
+  }
+
+  const rawTrack = {
+    ...createEventTarget(),
+    getSettings: () => ({ echoCancellation: "all" }),
+    stop() {}
+  };
+  const rawStream = {
+    getAudioTracks: () => [rawTrack],
+    getTracks: () => [rawTrack]
+  };
+
+  const sandbox = {
+    console: { warn() {}, error() {}, log() {} },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    performance,
+    Date,
+    Math,
+    Number,
+    Object,
+    Array,
+    Map,
+    Set,
+    Promise,
+    Uint8Array,
+    Float32Array,
+    ArrayBuffer,
+    Error,
+    TypeError,
+    DOMException,
+    Blob: class {},
+    URL: { createObjectURL: () => "blob:fake", revokeObjectURL() {} },
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    fetch: async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(16) }),
+    AudioContext: FakeAudioContext,
+    AudioBufferSourceNode: FakeAudioBufferSourceNode,
+    HTMLAudioElement: FakeHTMLAudioElement,
+    AudioWorkletNode: FakeAudioWorkletNode,
+    MediaStream: class {},
+    navigator: {
+      mediaDevices: {
+        getUserMedia: async () => rawStream
+      }
+    },
+    window: null,
+    // Stubs for SDK/React symbols imported at top of desktop/plugin.js
+    atom: (init) => {
+      let v = init;
+      return { get: () => v, set: (n) => { v = n; } };
+    },
+    useValue: (a) => a.get(),
+    PALETTE_AREA: "palette",
+    STATUSBAR_AREAS: { right: "right" },
+    jsx: () => null,
+    jsxs: () => null,
+    Fragment: Symbol("Fragment"),
+    useEffect: () => {},
+    useRef: () => ({ current: null }),
+    useState: (v) => [v, () => {}]
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+
+  vm.createContext(sandbox);
+  vm.runInContext(runnable, sandbox);
+
+  let disposeFn = null;
+  const fakeCtx = {
+    storage: { get: () => undefined, set() {} },
+    onDispose: (fn) => {
+      disposeFn = fn;
+    },
+    registerMany() {},
+    api: { fetch: async () => ({ ok: false }) },
+    host: { notify() {} }
+  };
+
+  sandbox.__plugin.register(fakeCtx);
+
+  try {
+    // 1. Start TTS AudioBufferSourceNode + local HTMLAudioElement BEFORE worklet attaches!
+    const ttsCtx = new FakeAudioContext();
+    ttsCtx.currentTime = 1.0;
+    const ttsSamples = new Float32Array(48000); // 1.0 s @ 48 kHz -> 16000 samples @ 16 kHz
+    for (let i = 0; i < ttsSamples.length; i++) ttsSamples[i] = 0.5;
+    const ttsBuffer = {
+      numberOfChannels: 1,
+      sampleRate: 48000,
+      length: 48000,
+      duration: 1.0,
+      getChannelData: () => ttsSamples
+    };
+    const bufSrc = new FakeAudioBufferSourceNode(ttsCtx, ttsBuffer);
+    bufSrc.start(1.0);
+
+    const htmlEl = new FakeHTMLAudioElement("http://127.0.0.1:9119/api/tts/clip.mp3");
+    await htmlEl.play();
+    // Wait a tick for async decodeElementUrlTo16k to populate htmlElementRefs
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Advance playback clock 250 ms while mic worklet is still initializing!
+    ttsCtx.currentTime = 1.25;
+    htmlEl.currentTime = 0.25;
+
+    // 2. Now getUserMedia begins attaching the worklet asynchronously.
+    const gumPromise = sandbox.navigator.mediaDevices.getUserMedia({ audio: true });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(addModuleRelease, "Expected audioWorklet.addModule to be awaited");
+    addModuleRelease();
+    await gumPromise;
+
+    // 3. Newly attached worklet must immediately receive playing=true and unread refChunks!
+    const playMsg = postedMessages.find((m) => m.type === "playback");
+    assert.ok(playMsg && playMsg.playing === true, "Expected playing=true sync on late attach");
+
+    const refMsgs = postedMessages.filter((m) => m.type === "refChunk");
+    assert.ok(refMsgs.length >= 2, `Expected replayed refChunks, got ${refMsgs.length}`);
+
+    // AudioBufferSourceNode started at 1.0s, attached at 1.25s -> ~0.75s = 12000 unread samples!
+    const totalSamples = refMsgs.reduce((sum, m) => sum + m.samples.length, 0);
+    assert.ok(
+      totalSamples >= 12000,
+      `Expected >=12000 replayed samples (0.75s remaining + HTMLAudio lookahead), got ${totalSamples}`
+    );
+
+    bufSrc.dispatch("ended");
+    htmlEl.dispatch("ended");
+  } finally {
+    if (disposeFn) disposeFn();
+  }
 });

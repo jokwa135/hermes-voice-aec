@@ -167,10 +167,16 @@ function createAudioInterceptor(ctx) {
   // Feeds the exact 16 kHz speaker waveform into the AudioWorklet's Two-Path
   // PBFDAF acoustic echo canceller for both WebAudio and HTMLAudioElement TTS.
   const activeAudioElements = new Set();
-  const activeBufferSources = new Map(); // AudioBufferSourceNode -> { ctx, timer }
+  const activeBufferSources = new Map(); // AudioBufferSourceNode -> { ctx, timer, pcm16k, startAtSec, startedAtPerfMs }
   const htmlElementTimers = new Map();
+  const htmlElementRefs = new Map(); // HTMLAudioElement -> { pcm16k }
   const decodedAudioCache = new Map(); // src -> Promise<Float32Array | null>
   let decodeCtx = null;
+
+  const nowPerfMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
 
   const getDecodeContext = () => {
     if (!decodeCtx && typeof window !== "undefined") {
@@ -186,21 +192,79 @@ function createAudioInterceptor(ctx) {
     return decodeCtx;
   };
 
-  const postRefChunk = (samples, delaySamples = 0) => {
-    if (!samples || !samples.length || activeNodes.size === 0) return;
+  const postRefChunkToNode = (node, samples, delaySamples = 0) => {
+    if (!node || !samples || !samples.length) return;
     // Slice large clips into 0.5 s chunks so postMessage stays tiny & responsive.
     const chunkMax = AEC_REF_RATE >> 1;
     for (let off = 0; off < samples.length; off += chunkMax) {
       const slice = samples.subarray(off, Math.min(samples.length, off + chunkMax));
       const d = Math.max(0, Math.round(delaySamples + off));
       const append = off > 0;
-      for (const node of activeNodes) {
-        try {
-          node.port.postMessage({ type: "refChunk", samples: slice, delaySamples: d, append });
-        } catch {
-          // port closed
+      try {
+        node.port.postMessage({ type: "refChunk", samples: slice, delaySamples: d, append });
+      } catch {
+        // port closed
+      }
+    }
+  };
+
+  const postRefChunk = (samples, delaySamples = 0) => {
+    if (!samples || !samples.length || activeNodes.size === 0) return;
+    for (const node of activeNodes) {
+      postRefChunkToNode(node, samples, delaySamples);
+    }
+  };
+
+  const replayActiveReferencesToNode = (node) => {
+    if (!node) return;
+    const isPlaying = activeAudioElements.size > 0 || activeBufferSources.size > 0;
+    try {
+      node.port.postMessage({ type: "playback", playing: isPlaying });
+    } catch {
+      // port closed
+    }
+
+    let replayedSamples = 0;
+    const nowMs = nowPerfMs();
+
+    for (const meta of activeBufferSources.values()) {
+      if (!meta || !meta.pcm16k || !meta.pcm16k.length) continue;
+      const elapsedSec =
+        meta.ctx && meta.ctx.state !== "closed" && typeof meta.ctx.currentTime === "number"
+          ? meta.ctx.currentTime - meta.startAtSec
+          : (nowMs - meta.startedAtPerfMs) / 1000;
+
+      if (elapsedSec < 0) {
+        const delaySamples = Math.round(-elapsedSec * AEC_REF_RATE);
+        postRefChunkToNode(node, meta.pcm16k, delaySamples);
+        replayedSamples += meta.pcm16k.length;
+      } else {
+        const skip = Math.floor(elapsedSec * AEC_REF_RATE);
+        if (skip < meta.pcm16k.length) {
+          const remaining = skip > 0 ? meta.pcm16k.subarray(skip) : meta.pcm16k;
+          postRefChunkToNode(node, remaining, 0);
+          replayedSamples += remaining.length;
         }
       }
+    }
+
+    for (const el of activeAudioElements) {
+      if (el.paused || el.ended) continue;
+      const refState = htmlElementRefs.get(el);
+      if (!refState || !refState.pcm16k || !refState.pcm16k.length) continue;
+      const nowPos = Math.max(0, Math.floor((el.currentTime || 0) * AEC_REF_RATE));
+      const horizon = Math.min(refState.pcm16k.length, nowPos + Math.round(AEC_REF_RATE * 0.12));
+      if (horizon > nowPos) {
+        const slice = refState.pcm16k.subarray(nowPos, horizon);
+        postRefChunkToNode(node, slice, 0);
+        replayedSamples += slice.length;
+      }
+    }
+
+    if (replayedSamples > 0) {
+      console.warn(
+        "[voice-tts] [hermes-voice-aec] replayed in-flight ref samples=" + replayedSamples
+      );
     }
   };
 
@@ -231,19 +295,31 @@ function createAudioInterceptor(ctx) {
     }
   };
 
+  const isLocalAudioUrl = (src) => {
+    if (!src || typeof src !== "string") return false;
+    return (
+      src.startsWith("data:") ||
+      src.startsWith("blob:") ||
+      src.startsWith("hermes-media:") ||
+      src.startsWith("http://127.0.0.1") ||
+      src.startsWith("http://localhost") ||
+      src.startsWith("/api/")
+    );
+  };
+
   const decodeElementUrlTo16k = (src) => {
-    if (!src || typeof src !== "string") return Promise.resolve(null);
-    if (!src.startsWith("data:") && !src.startsWith("blob:")) return Promise.resolve(null);
+    if (!isLocalAudioUrl(src)) return Promise.resolve(null);
     if (decodedAudioCache.has(src)) return decodedAudioCache.get(src);
 
     const p = fetch(src)
-      .then((res) => res.arrayBuffer())
+      .then((res) => (res && res.ok !== false ? res.arrayBuffer() : null))
       .then((buf) => {
+        if (!buf) return null;
         const dc = getDecodeContext();
         if (!dc) return null;
         return dc.decodeAudioData(buf.slice(0));
       })
-      .then((audioBuf) => downmixAndResampleTo16k(audioBuf))
+      .then((audioBuf) => (audioBuf ? downmixAndResampleTo16k(audioBuf) : null))
       .catch(() => null);
 
     if (decodedAudioCache.size > 16) {
@@ -285,6 +361,7 @@ function createAudioInterceptor(ctx) {
       };
       const done = () => {
         stopPump();
+        htmlElementRefs.delete(el);
         if (activeAudioElements.delete(el)) updatePlayingState();
       };
       if (!activeAudioElements.has(el)) {
@@ -294,11 +371,14 @@ function createAudioInterceptor(ctx) {
         el.addEventListener("error", done, { once: true });
         updatePlayingState();
 
-        // Decode data:/blob: TTS clips into 16 kHz far-end reference PCM and pump live slices.
-        if (el.src && activeNodes.size > 0) {
+        // Always decode local TTS clips into 16 kHz far-end reference PCM regardless of
+        // activeNodes.size so worklets that finish attaching mid-utterance still get ref audio.
+        const audioSrc = el.currentSrc || el.src;
+        if (audioSrc && isLocalAudioUrl(audioSrc)) {
           let lastSampleSent = Math.floor((el.currentTime || 0) * AEC_REF_RATE);
-          void decodeElementUrlTo16k(el.src).then((pcm16k) => {
+          void decodeElementUrlTo16k(audioSrc).then((pcm16k) => {
             if (!pcm16k || !activeAudioElements.has(el) || el.paused || el.ended) return;
+            htmlElementRefs.set(el, { pcm16k });
             console.warn("[voice-tts] [hermes-voice-aec] ref tap HTMLAudioElement samples=" + pcm16k.length);
             const pump = () => {
               if (!activeAudioElements.has(el) || el.paused || el.ended) {
@@ -306,6 +386,11 @@ function createAudioInterceptor(ctx) {
                 return;
               }
               const nowPos = Math.floor((el.currentTime || 0) * AEC_REF_RATE);
+              if (activeNodes.size === 0) {
+                // Keep pointer synced with live playback until a worklet attaches.
+                lastSampleSent = nowPos;
+                return;
+              }
               const horizon = Math.min(pcm16k.length, nowPos + Math.round(AEC_REF_RATE * 0.12));
               if (nowPos < lastSampleSent - AEC_REF_RATE * 0.25) {
                 lastSampleSent = nowPos;
@@ -369,25 +454,40 @@ function createAudioInterceptor(ctx) {
       // AudioContext.close() cuts a source without firing its `ended` event.
       const expireMs = Math.min(90000, Math.max(400, Math.ceil((delaySec + bufDur) * 1000) + 350));
 
-      if (!activeBufferSources.has(src)) {
+      let meta = activeBufferSources.get(src);
+      if (!meta) {
         const timer = setTimeout(done, expireMs);
-        activeBufferSources.set(src, { ctx: src.context || null, timer });
+        meta = {
+          ctx: src.context || null,
+          timer,
+          pcm16k: null,
+          startAtSec: startAt,
+          startedAtPerfMs: nowPerfMs() + delaySec * 1000
+        };
+        activeBufferSources.set(src, meta);
         src.addEventListener("ended", done, { once: true });
         updatePlayingState();
       }
       try {
         const res = origSourceStart.apply(this, arguments);
-        if (src.buffer && activeNodes.size > 0) {
+        // Always capture & cache 16 kHz far-end PCM even when activeNodes.size === 0 so a
+        // worklet that finishes async initialization mid-playback replays the unread tail.
+        if (src.buffer) {
           const pcm16k = downmixAndResampleTo16k(src.buffer, offset || 0, duration);
           if (pcm16k && pcm16k.length > 0) {
-            const delaySamples = Math.round(delaySec * AEC_REF_RATE);
-            console.warn(
-              "[voice-tts] [hermes-voice-aec] ref tap AudioBufferSourceNode samples=" +
-                pcm16k.length +
-                " delay=" +
-                delaySamples
-            );
-            postRefChunk(pcm16k, delaySamples);
+            meta.pcm16k = pcm16k;
+            meta.startAtSec = startAt;
+            meta.startedAtPerfMs = nowPerfMs() + delaySec * 1000;
+            if (activeNodes.size > 0) {
+              const delaySamples = Math.round(delaySec * AEC_REF_RATE);
+              console.warn(
+                "[voice-tts] [hermes-voice-aec] ref tap AudioBufferSourceNode samples=" +
+                  pcm16k.length +
+                  " delay=" +
+                  delaySamples
+              );
+              postRefChunk(pcm16k, delaySamples);
+            }
           }
         }
         return res;
@@ -566,6 +666,7 @@ function createAudioInterceptor(ctx) {
       silentSink.connect(audioCtx.destination);
 
       activeNodes.add(worklet);
+      replayActiveReferencesToNode(worklet);
       activePipelines.add(cleanup);
       $activePipelines.set(activePipelines.size);
       console.warn(
@@ -697,6 +798,7 @@ function createAudioInterceptor(ctx) {
         clearInterval(timer);
       }
       htmlElementTimers.clear();
+      htmlElementRefs.clear();
       decodedAudioCache.clear();
       if (decodeCtx && decodeCtx.state !== "closed") {
         void decodeCtx.close().catch(() => {});
@@ -1007,6 +1109,6 @@ export default {
       }
     ]);
 
-    console.warn("[voice-tts] [hermes-voice-aec] v1.2 Ref-AEC+RNNoise registered");
+    console.warn("[voice-tts] [hermes-voice-aec] v1.2.1 Ref-AEC+RNNoise registered");
   }
 };
