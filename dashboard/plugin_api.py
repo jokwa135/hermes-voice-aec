@@ -101,6 +101,13 @@ def has_loopback_flags(flags: list[str]) -> bool:
     return all(feat in token_set for feat in AEC_FEATURES)
 
 
+class _HermesIndentDumper(yaml.SafeDumper):
+    """Emit 4-space list items under 2-space mapping keys (required by Hermes Desktop's launch reader)."""
+
+    def increase_indent(self, flow: bool = False, indentless: bool = False):
+        return super().increase_indent(flow, False)
+
+
 def apply_loopback_flags(config_path: Path, enable: bool) -> dict[str, Any]:
     cfg = _read_yaml_dict(config_path)
     desktop = cfg.get("desktop")
@@ -136,7 +143,7 @@ def apply_loopback_flags(config_path: Path, enable: bool) -> dict[str, Any]:
     config_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = config_path.with_suffix(".yaml.tmp")
     tmp_path.write_text(
-        yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True),
+        yaml.dump(cfg, Dumper=_HermesIndentDumper, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
     os.replace(tmp_path, config_path)

@@ -670,16 +670,19 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
 export default {
   id: PLUGIN_ID,
   name: "Voice AEC & Denoise",
+  description:
+    "Native Windows loopback acoustic echo cancellation and real-time RNNoise neural denoising + VAD gating for open-speaker voice barge-in.",
   register(ctx) {
     // Restore saved user preferences.
-    const savedEnabled = ctx.storage.get("enabled");
+    const savedEnabled = ctx.storage.get("enabled", true);
     if (typeof savedEnabled === "boolean") $enabled.set(savedEnabled);
-    const savedPreset = ctx.storage.get("preset");
+    const savedPreset = ctx.storage.get("preset", "balanced");
     if (savedPreset === "light" || savedPreset === "balanced" || savedPreset === "strict") {
       $preset.set(savedPreset);
     }
 
     const interceptor = createAudioInterceptor(ctx);
+    ctx.onDispose(() => interceptor.dispose());
 
     const onToggle = (next) => {
       const value = typeof next === "boolean" ? next : !$enabled.get();
@@ -698,31 +701,32 @@ export default {
     void refreshBackendStatus(ctx);
     void prefetchV02Wasm(ctx);
 
-    ctx.register({
-      id: "status-chip",
-      area: STATUSBAR_AREAS.right,
-      order: 60,
-      render: () => jsx(VoiceAecStatusChip, { ctx, onToggle, onPreset })
-    });
-
-    ctx.register({
-      id: "toggle-aec",
-      area: PALETTE_AREA,
-      data: {
-        title: "Toggle Voice AEC & Denoise",
-        run: () => {
-          const next = !$enabled.get();
-          onToggle(next);
-          host.notify({
-            kind: "info",
-            message: next ? "Voice AEC & Denoise enabled." : "Voice AEC & Denoise paused."
-          });
+    ctx.registerMany([
+      {
+        id: "status-chip",
+        area: STATUSBAR_AREAS.right,
+        order: 60,
+        render: () => jsx(VoiceAecStatusChip, { ctx, onToggle, onPreset })
+      },
+      {
+        id: "toggle-aec",
+        area: PALETTE_AREA,
+        data: {
+          id: "voice-aec.toggle",
+          label: "Voice AEC: Toggle Denoise & Echo Cancellation",
+          keywords: ["voice", "aec", "echo", "denoise", "barge-in", "rnnoise"],
+          run: () => {
+            const next = !$enabled.get();
+            onToggle(next);
+            host.notify({
+              kind: "info",
+              message: next ? "Voice AEC & Denoise enabled." : "Voice AEC & Denoise paused."
+            });
+          }
         }
       }
-    });
+    ]);
 
-    return () => {
-      interceptor.dispose();
-    };
+    console.log("[hermes-voice-aec] registered into statusBar.right");
   }
 };
