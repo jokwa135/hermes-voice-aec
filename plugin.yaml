@@ -1,0 +1,11 @@
+name: hermes-voice-aec
+version: 1.0.0
+description: "Update-proof native acoustic echo cancellation and RNNoise neural noise suppression for Hermes Desktop voice mode on open speakers — no Krisp, NVIDIA Broadcast, or external virtual microphones required."
+author: jokwa135
+homepage: https://github.com/jokwa135/hermes-voice-aec
+kind: standalone
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.21.5"
+license: Apache-2.0
+tags: [voice, audio, aec, denoise, barge-in, rnnoise, desktop]
