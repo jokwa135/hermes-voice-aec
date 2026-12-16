@@ -17,7 +17,7 @@ const RNNOISE_SAMPLE_RATE = 48000;
 const RNNOISE_FRAME_SIZE = 480;
 const PCM16_SCALE = 32768;
 const INV_PCM16_SCALE = 1 / PCM16_SCALE;
-const REF_RING_SIZE = 65536; // ~4.1 s at 16 kHz (power of 2 for bitmask indexing)
+const REF_RING_SIZE = 1048576; // ~65.5 s at 16 kHz (power of 2; handles long pre-buffered TTS)
 const REF_RING_MASK = REF_RING_SIZE - 1;
 
 const PRESET_PARAMS = {
@@ -347,9 +347,9 @@ class HermesVoiceAecProcessor extends AudioWorkletProcessor {
     this.lastVad = typeof vad === "number" && Number.isFinite(vad) ? vad : 0;
 
     const params = PRESET_PARAMS[this.preset] || PRESET_PARAMS.balanced;
-    // When Reference AEC is actively suppressing speaker echo and no double-talk is
-    // present, hold the RNNoise post-gate tighter; open fast when user speech breaks through.
-    const isEchoPhase = this.playbackActive || this.lastRefActive;
+    // Drive echo-phase gating strictly from real far-end reference energy so a
+    // missed playback-end event can never keep the user's mic gated after barge-in.
+    const isEchoPhase = this.lastRefActive;
     const vadThreshold = isEchoPhase
       ? this.lastDoubleTalk
         ? params.idleVadThreshold + 0.1

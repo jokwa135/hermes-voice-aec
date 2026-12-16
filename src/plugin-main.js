@@ -167,7 +167,7 @@ function createAudioInterceptor(ctx) {
   // Feeds the exact 16 kHz speaker waveform into the AudioWorklet's Two-Path
   // PBFDAF acoustic echo canceller for both WebAudio and HTMLAudioElement TTS.
   const activeAudioElements = new Set();
-  const activeBufferSources = new Set();
+  const activeBufferSources = new Map(); // AudioBufferSourceNode -> { ctx, timer }
   const htmlElementTimers = new Map();
   const decodedAudioCache = new Map(); // src -> Promise<Float32Array | null>
   let decodeCtx = null;
@@ -299,7 +299,7 @@ function createAudioInterceptor(ctx) {
           let lastSampleSent = Math.floor((el.currentTime || 0) * AEC_REF_RATE);
           void decodeElementUrlTo16k(el.src).then((pcm16k) => {
             if (!pcm16k || !activeAudioElements.has(el) || el.paused || el.ended) return;
-            console.warn("[hermes-voice-aec] ref tap HTMLAudioElement samples=" + pcm16k.length);
+            console.warn("[voice-tts] [hermes-voice-aec] ref tap HTMLAudioElement samples=" + pcm16k.length);
             const pump = () => {
               if (!activeAudioElements.has(el) || el.paused || el.ended) {
                 stopPump();
@@ -332,34 +332,57 @@ function createAudioInterceptor(ctx) {
     };
   }
 
+  const releaseBufferSource = (src) => {
+    const meta = activeBufferSources.get(src);
+    if (!meta) return false;
+    if (meta.timer) clearTimeout(meta.timer);
+    activeBufferSources.delete(src);
+    updatePlayingState();
+    return true;
+  };
+
   // Patch AudioBufferSourceNode.prototype.start & .stop passively (tracks WebAudio TTS streams
   // and feeds exact scheduled far-end PCM into our PBFDAF acoustic echo canceller).
   const origSourceStart =
     typeof AudioBufferSourceNode !== "undefined" ? AudioBufferSourceNode.prototype.start : null;
   const origSourceStop =
     typeof AudioBufferSourceNode !== "undefined" ? AudioBufferSourceNode.prototype.stop : null;
+  const origAudioCtxClose =
+    typeof AudioContext !== "undefined" ? AudioContext.prototype.close : null;
+
   if (origSourceStart) {
     AudioBufferSourceNode.prototype.start = function patchedHermesAecStart(when, offset, duration) {
       const src = this;
       const done = () => {
-        if (activeBufferSources.delete(src)) updatePlayingState();
+        releaseBufferSource(src);
       };
+      const ctxTime = src.context ? src.context.currentTime : 0;
+      const startAt = typeof when === "number" && Number.isFinite(when) ? when : ctxTime;
+      const delaySec = Math.max(0, startAt - ctxTime);
+      const bufDur =
+        typeof duration === "number" && Number.isFinite(duration) && duration > 0
+          ? duration
+          : src.buffer
+            ? Math.max(0, src.buffer.duration - (offset || 0))
+            : 4;
+      // Safety expiration timer guarantees `$playing` can never stick true if
+      // AudioContext.close() cuts a source without firing its `ended` event.
+      const expireMs = Math.min(90000, Math.max(400, Math.ceil((delaySec + bufDur) * 1000) + 350));
+
       if (!activeBufferSources.has(src)) {
-        activeBufferSources.add(src);
+        const timer = setTimeout(done, expireMs);
+        activeBufferSources.set(src, { ctx: src.context || null, timer });
         src.addEventListener("ended", done, { once: true });
         updatePlayingState();
       }
       try {
         const res = origSourceStart.apply(this, arguments);
         if (src.buffer && activeNodes.size > 0) {
-          const ctxTime = src.context ? src.context.currentTime : 0;
-          const startAt = typeof when === "number" && Number.isFinite(when) ? when : ctxTime;
-          const delaySec = Math.max(0, startAt - ctxTime);
           const pcm16k = downmixAndResampleTo16k(src.buffer, offset || 0, duration);
           if (pcm16k && pcm16k.length > 0) {
             const delaySamples = Math.round(delaySec * AEC_REF_RATE);
             console.warn(
-              "[hermes-voice-aec] ref tap AudioBufferSourceNode samples=" +
+              "[voice-tts] [hermes-voice-aec] ref tap AudioBufferSourceNode samples=" +
                 pcm16k.length +
                 " delay=" +
                 delaySamples
@@ -376,11 +399,23 @@ function createAudioInterceptor(ctx) {
   }
   if (origSourceStop) {
     AudioBufferSourceNode.prototype.stop = function patchedHermesAecStop(...args) {
-      const src = this;
-      if (activeBufferSources.delete(src)) {
-        updatePlayingState();
-      }
+      releaseBufferSource(this);
       return origSourceStop.apply(this, args);
+    };
+  }
+  if (origAudioCtxClose) {
+    AudioContext.prototype.close = function patchedHermesAecCtxClose(...args) {
+      const closedCtx = this;
+      let removed = false;
+      for (const [src, meta] of [...activeBufferSources.entries()]) {
+        if (meta.ctx === closedCtx) {
+          if (meta.timer) clearTimeout(meta.timer);
+          activeBufferSources.delete(src);
+          removed = true;
+        }
+      }
+      if (removed) updatePlayingState();
+      return origAudioCtxClose.apply(this, args);
     };
   }
 
@@ -534,7 +569,7 @@ function createAudioInterceptor(ctx) {
       activePipelines.add(cleanup);
       $activePipelines.set(activePipelines.size);
       console.warn(
-        "[hermes-voice-aec] mic pipeline active v" +
+        "[voice-tts] [hermes-voice-aec] mic pipeline active v" +
           modelVersion +
           " rate=" +
           audioCtx.sampleRate +
@@ -651,6 +686,12 @@ function createAudioInterceptor(ctx) {
       }
       if (origSourceStop) {
         AudioBufferSourceNode.prototype.stop = origSourceStop;
+      }
+      if (origAudioCtxClose) {
+        AudioContext.prototype.close = origAudioCtxClose;
+      }
+      for (const meta of activeBufferSources.values()) {
+        if (meta.timer) clearTimeout(meta.timer);
       }
       for (const timer of htmlElementTimers.values()) {
         clearInterval(timer);
@@ -966,6 +1007,6 @@ export default {
       }
     ]);
 
-    console.warn("[hermes-voice-aec] v1.1 Ref-AEC+RNNoise registered");
+    console.warn("[voice-tts] [hermes-voice-aec] v1.2 Ref-AEC+RNNoise registered");
   }
 };

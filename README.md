@@ -1,18 +1,18 @@
 # Hermes Voice AEC & Denoise
 
-**Use case:** Stop Hermes Desktop voice barge-in from cutting off replies or capturing phantom speech when using open speakers. This update-proof plugin adds native Windows system-loopback Acoustic Echo Cancellation (AEC) and real-time RNNoise neural denoising + speaker-aware voice activity gating directly inside Hermes Desktop — no Krisp, NVIDIA Broadcast, or external virtual microphones required.
+**Use case:** Stop Hermes Desktop voice barge-in from cutting off replies or capturing phantom speech when using open speakers. This update-proof plugin combines a real-time **Two-Path PBFDAF Reference Acoustic Echo Canceller** (fed directly by Hermes's live TTS playback stream), **RNNoise v0.2 neural denoising**, and optional Windows Chromium AEC flags directly inside Hermes Desktop — no Krisp, NVIDIA Broadcast, or external virtual microphones required.
 
 ## Why This Exists
 
-On Windows open speakers, Chromium's default `echoCancellation: true` often fails to cancel same-app TTS speaker playback, causing Hermes Desktop's barge-in mode to cut off replies mid-sentence and capture phantom speech when nobody is talking.
+On open speakers (especially on Windows), Chromium's built-in `echoCancellation: true` often fails to cancel same-app TTS playback, causing Hermes Desktop's barge-in mode to cut off replies mid-sentence and capture phantom speech when nobody is talking.
 
 This unified Hermes plugin fixes both problems natively inside Hermes Desktop and **survives Hermes updates** without modifying any core Hermes Desktop files:
 
-1. **Windows WASAPI System-Loopback AEC (`echoCancellation: "all"`)**: Uses Hermes Desktop's built-in `desktop.electron_flags` setting (`--enable-features=ChromeWideEchoCancellation,SystemLoopbackAsAecReference:forced_on/true`) and upgrades microphone requests to `echoCancellation: "all"` so Chromium WebRTC AEC3 subtracts live system speaker output before capture.
-2. **Real-Time RNNoise Neural Denoiser & VAD Gate (`AudioWorklet` + WASM)**: Runs Xiph's RNNoise neural network directly inside the renderer audio pipeline at 48 kHz (with transparent resampling for 44.1 kHz / 16 kHz mics). Strips fans, hum, keyboard clicks, and room hiss before `MediaRecorder`, live STT, or barge-in ever see the signal.
-3. **Speaker-Playback-Aware Barge-In Protection**: Passively tracks when Hermes is speaking out loud and tightens the neural VAD gate during playback so residual speaker bleed does not cut off replies, while real near-end human speech interrupts naturally.
-4. **Competing Twin Stream Guard**: Skips Hermes Desktop's uncancelled twin capture when Windows system-loopback AEC (`"all"`) is active so a second stream never degrades WASAPI AEC or triggers false talk-over interrupts.
-5. **Status Bar Controls**: Compact status-bar chip with live AEC mode, RNNoise engine version (`v0.2` / `v0.1`), live neural VAD meter, sensitivity presets (`Light`, `Balanced`, `Strict`), master ON/OFF toggle, and a 1-click Windows loopback flag installer.
+1. **Two-Path PBFDAF Reference Acoustic Echo Canceller (`AudioWorklet`, 320 ms tail)**: Passively taps the exact digital far-end TTS playback stream from both `AudioBufferSourceNode` and `HTMLAudioElement` into a 65.5-second 16 kHz reference ring buffer, runs a 40-partition frequency-domain NLMS adaptive filter + Wiener residual echo suppressor with double-talk protection, and physically subtracts Hermes's speaker output from your mic while letting your voice punch through for instant barge-in.
+2. **Real-Time RNNoise Neural Denoiser & VAD (`AudioWorklet` + WASM)**: Runs Xiph's RNNoise v0.2 neural network (with built-in compact v0.1 fallback) directly inside the renderer audio pipeline at 48 kHz (transparent resampling for 44.1 kHz mics). Strips fans, hum, keyboard clicks, and room hiss before `MediaRecorder`, live STT, or barge-in ever see the signal.
+3. **Optional Windows Chromium AEC Flags**: Uses Hermes Desktop's built-in `desktop.electron_flags` setting (`--enable-features=ChromeWideEchoCancellation,SystemLoopbackAsAecReference:forced_on/true`) with exact 4-space YAML formatting for additional OS-level cancellation where supported.
+4. **Competing Twin Stream Guard & Safe Post-Barge-In Recovery**: Skips Hermes Desktop's uncancelled twin capture while our AEC pipeline is active, and drives echo gating strictly from real far-end reference energy (+ `AudioContext.close` cleanup) so your mic returns cleanly to full unity gain immediately after barge-in.
+5. **Status Bar Controls**: Compact status-bar chip with live AEC mode, RNNoise engine version (`v0.2` / `v0.1`), live ERLE / neural VAD meter, sensitivity presets (`Light`, `Balanced`, `Strict`), master ON/OFF toggle, and a 1-click Windows loopback flag toggle.
 
 ## Install
 

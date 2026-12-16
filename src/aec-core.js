@@ -188,6 +188,7 @@ function createPartitionedAec(options = {}) {
   let errShadPowerBroad = 0;
   let erleDb = 0;
   let doubleTalk = false;
+  let doubleTalkStreak = 0;
   let refActive = false;
   let broadbandGain = 1.0;
 
@@ -229,6 +230,7 @@ function createPartitionedAec(options = {}) {
     errShadPowerBroad = 0;
     erleDb = 0;
     doubleTalk = false;
+    doubleTalkStreak = 0;
     refActive = false;
     broadbandGain = 1.0;
   }
@@ -249,12 +251,14 @@ function createPartitionedAec(options = {}) {
     const micRms = Math.sqrt(micEnergy / AEC_BLOCK);
 
     if (refRms > 0.0008) {
-      // Keep AEC tail active for ~250 ms after far-end drops to silence
+      // Keep AEC tail active for ~360 ms after far-end drops to silence
       refTailFrames = P + 6;
     } else if (refTailFrames > 0) {
       refTailFrames--;
     }
-    refActive = refTailFrames > 0 || forcePlaying;
+    // Drive refActive strictly from actual far-end reference audio so a missed
+    // playback-end event can NEVER leave the mic gated after barge-in.
+    refActive = refTailFrames > 0;
 
     // 2. Push far-end 256-sample overlap-save window into partition ring
     for (let i = 0; i < AEC_BLOCK; i++) {
@@ -380,16 +384,22 @@ function createPartitionedAec(options = {}) {
         : 0;
     erleDb = 0.9 * erleDb + 0.1 * Math.max(0, Math.min(40, rawErle));
 
-    // Double-talk indicator:
-    // True when residual error stays a large fraction of mic AND mic energy exceeds
-    // what our converged echo path predicts.
+    // Double-talk indicator with 3-frame (~24 ms) confirmation so brief nonlinear
+    // plosive bursts from speakers never open the echo gate prematurely.
     const predictedEnergy = Math.max(0, micPowerBroad - errMainPowerBroad);
     const echoConverged = predictedEnergy > micPowerBroad * 0.25;
     const residualRatio = (eMainEnergy + 1e-8) / (micEnergy + 1e-8);
-    doubleTalk =
-      micRms > 0.015 &&
+    const rawDoubleTalk =
+      micRms > 0.02 &&
+      eMainEnergy > refEnergy * 0.08 &&
       ((echoConverged && eMainEnergy > predictedEnergy * tuning.doubleTalkRatio) ||
         (!echoConverged && residualRatio > 0.88 && micRms > Math.max(0.06, refRms * 1.15)));
+    if (rawDoubleTalk) {
+      doubleTalkStreak = Math.min(20, doubleTalkStreak + 1);
+    } else {
+      doubleTalkStreak = Math.max(0, doubleTalkStreak - 2);
+    }
+    doubleTalk = doubleTalkStreak >= 3;
 
     // 5. Adapt frequency-domain NLMS filters
     fft.forwardReal(errMainTime, errMainRe, errMainIm);

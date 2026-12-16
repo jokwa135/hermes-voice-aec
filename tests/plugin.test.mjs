@@ -308,5 +308,15 @@ test("worklet Reference PBFDAF AEC crushes delayed reverberant speaker echo whil
     "Expected live refActive telemetry from worklet"
   );
 
+  // Post-barge-in recovery: even if `playing` stays true due to a missed stop event,
+  // clearing the reference buffer must restore clean near-end voice passthrough within ~400 ms.
+  proc.port.onmessage({ data: { type: "clearRef" } });
+  const recoveryVoice = makeHarmonicVoice(rate, rate);
+  const recoveryOut = runSignal(proc, recoveryVoice);
+  assert.ok(
+    rms(recoveryOut, Math.floor(rate * 0.5)) > rms(recoveryVoice, Math.floor(rate * 0.5)) * 0.75,
+    "Expected clean post-barge-in voice passthrough once reference playback stops"
+  );
+
   proc.port.onmessage({ data: { type: "dispose" } });
 });
