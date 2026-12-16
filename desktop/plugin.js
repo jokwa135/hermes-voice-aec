@@ -521,6 +521,10 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
   useEffect(() => {
     if (open) {
       void refreshBackendStatus(ctx);
+      if (!v02BytesCache) {
+        v02FetchPromise = null;
+        void prefetchV02Wasm(ctx);
+      }
     }
   }, [open, ctx]);
 
@@ -591,7 +595,9 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
       jsx(PopoverContent, {
         align: "end",
         side: "top",
-        style: { width: "268px", padding: "12px" },
+        sideOffset: 8,
+        onOpenAutoFocus: (e) => e.preventDefault(),
+        style: { width: "272px", padding: "12px 12px 14px" },
         children: jsxs("div", {
           style: { display: "flex", flexDirection: "column", gap: "10px" },
           children: [
@@ -623,6 +629,7 @@ function VoiceAecStatusChip({ ctx, onToggle, onPreset }) {
                   children: "Speaker Echo Gate"
                 }),
                 jsx(SegmentedControl, {
+                  className: "w-full",
                   options: PRESET_OPTIONS,
                   value: preset,
                   onChange: onPreset,

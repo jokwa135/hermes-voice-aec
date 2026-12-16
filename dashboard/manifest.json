@@ -1,0 +1,9 @@
+{
+  "name": "hermes-voice-aec",
+  "label": "Voice AEC & Denoise",
+  "description": "Local RNNoise v0.2 weights and Windows WASAPI loopback echo-cancellation flag helper for Hermes Desktop.",
+  "icon": "AudioLines",
+  "version": "1.0.0",
+  "tab": { "path": "/hermes-voice-aec", "hidden": true },
+  "api": "plugin_api.py"
+}
