@@ -299,6 +299,7 @@ function createAudioInterceptor(ctx) {
           let lastSampleSent = Math.floor((el.currentTime || 0) * AEC_REF_RATE);
           void decodeElementUrlTo16k(el.src).then((pcm16k) => {
             if (!pcm16k || !activeAudioElements.has(el) || el.paused || el.ended) return;
+            console.warn("[hermes-voice-aec] ref tap HTMLAudioElement samples=" + pcm16k.length);
             const pump = () => {
               if (!activeAudioElements.has(el) || el.paused || el.ended) {
                 stopPump();
@@ -356,7 +357,14 @@ function createAudioInterceptor(ctx) {
           const delaySec = Math.max(0, startAt - ctxTime);
           const pcm16k = downmixAndResampleTo16k(src.buffer, offset || 0, duration);
           if (pcm16k && pcm16k.length > 0) {
-            postRefChunk(pcm16k, Math.round(delaySec * AEC_REF_RATE));
+            const delaySamples = Math.round(delaySec * AEC_REF_RATE);
+            console.warn(
+              "[hermes-voice-aec] ref tap AudioBufferSourceNode samples=" +
+                pcm16k.length +
+                " delay=" +
+                delaySamples
+            );
+            postRefChunk(pcm16k, delaySamples);
           }
         }
         return res;
@@ -525,6 +533,14 @@ function createAudioInterceptor(ctx) {
       activeNodes.add(worklet);
       activePipelines.add(cleanup);
       $activePipelines.set(activePipelines.size);
+      console.warn(
+        "[hermes-voice-aec] mic pipeline active v" +
+          modelVersion +
+          " rate=" +
+          audioCtx.sampleRate +
+          " echo=" +
+          String(echoSetting)
+      );
 
       const outStream = dest.stream;
       const outTrack = outStream.getAudioTracks()[0];
@@ -552,8 +568,9 @@ function createAudioInterceptor(ctx) {
       }
 
       return outStream;
-    } catch {
+    } catch (err) {
       // Never break microphone capture if AudioWorklet fails to initialize.
+      console.error("[hermes-voice-aec] worklet init failed:", err);
       cleanup();
       return rawStream;
     }
@@ -949,6 +966,6 @@ export default {
       }
     ]);
 
-    console.log("[hermes-voice-aec] registered into statusBar.right");
+    console.warn("[hermes-voice-aec] v1.1 Ref-AEC+RNNoise registered");
   }
 };
